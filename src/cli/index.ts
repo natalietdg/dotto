@@ -12,6 +12,7 @@ import {
   recordProofCommand,
   anchorCommand,
   verifyCommand,
+  serveCommand,
 } from './commands';
 
 const program = new Command();
@@ -142,6 +143,19 @@ program
   .action(async (txId) => {
     try {
       await verifyCommand(txId);
+    } catch (error) {
+      console.error('Error:', (error as Error).message);
+      process.exit(1);
+    }
+  });
+
+program
+  .command('serve')
+  .description('Start live viewer with interactive dependency graph')
+  .option('-p, --port <number>', 'Port to run server on', '5173')
+  .action(async (options) => {
+    try {
+      await serveCommand({ port: parseInt(options.port) });
     } catch (error) {
       console.error('Error:', (error as Error).message);
       process.exit(1);

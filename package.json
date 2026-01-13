@@ -14,7 +14,8 @@
   ],
   "scripts": {
     "build": "tsc",
-    "prepublishOnly": "npm run build",
+    "build-viewer": "node scripts/build-viewer.js",
+    "prepublishOnly": "npm run build && npm run build-viewer",
     "dev": "npm run build && (node dist/cli/index.js scan --base origin/main || true) && node dist/cli/index.js crawl && node scripts/prepare-viewer.js && cd src/viewer && npm install && npm run dev",
     "demo": "npm run build && node dist/cli/index.js crawl && node scripts/prepare-viewer.js && cd src/viewer && npm run dev",
     "test": "echo \"Tests coming soon\" && exit 0",
