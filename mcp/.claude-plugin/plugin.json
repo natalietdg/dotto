@@ -1,0 +1,17 @@
+{
+  "$schema_note": "Stub for Day 5-6 plugin work. Verify against current Claude Code plugin manifest spec before shipping.",
+  "name": "dotto",
+  "version": "0.1.0",
+  "description": "Schema-aware blast radius for TypeScript monorepos. Lets Claude Code see what a change breaks before it writes the diff.",
+  "author": "Natalie Leong",
+  "homepage": "https://github.com/natalietdg/dotto",
+  "mcpServers": {
+    "dotto": {
+      "command": "node",
+      "args": ["${PLUGIN_DIR}/../dist/server.js"]
+    }
+  },
+  "commands": {
+    "_todo": "Add slash commands like /dotto-scope and /dotto-impact in Day 5-6"
+  }
+}

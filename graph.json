@@ -71,7 +71,11 @@
           "required": true
         }
       ],
+<<<<<<< Updated upstream
       "lastModified": "2025-11-13T03:49:20.177Z"
+=======
+      "lastModified": "2025-12-23T12:10:08.860Z"
+>>>>>>> Stashed changes
     },
     "examples/bank-a/clearing/ClearingDto.ts:SettlementBatchDto": {
       "id": "examples/bank-a/clearing/ClearingDto.ts:SettlementBatchDto",
@@ -114,7 +118,11 @@
           "required": true
         }
       ],
+<<<<<<< Updated upstream
       "lastModified": "2025-11-13T03:49:20.177Z"
+=======
+      "lastModified": "2025-12-23T12:10:08.861Z"
+>>>>>>> Stashed changes
     },
     "examples/bank-a/clearing/ClearingDto.ts:ReconciliationDto": {
       "id": "examples/bank-a/clearing/ClearingDto.ts:ReconciliationDto",
@@ -157,7 +165,11 @@
           "required": true
         }
       ],
+<<<<<<< Updated upstream
       "lastModified": "2025-11-13T03:49:20.177Z"
+=======
+      "lastModified": "2025-12-23T12:10:08.861Z"
+>>>>>>> Stashed changes
     },
     "examples/bank-a/risk-engine/RiskDto.ts:RiskCalculationDto": {
       "id": "examples/bank-a/risk-engine/RiskDto.ts:RiskCalculationDto",
@@ -235,7 +247,11 @@
           "required": true
         }
       ],
+<<<<<<< Updated upstream
       "lastModified": "2025-11-13T03:49:20.180Z"
+=======
+      "lastModified": "2025-12-23T12:10:08.862Z"
+>>>>>>> Stashed changes
     },
     "examples/bank-a/risk-engine/RiskDto.ts:ExposureDto": {
       "id": "examples/bank-a/risk-engine/RiskDto.ts:ExposureDto",
@@ -298,7 +314,11 @@
           "required": true
         }
       ],
+<<<<<<< Updated upstream
       "lastModified": "2025-11-13T03:49:20.180Z"
+=======
+      "lastModified": "2025-12-23T12:10:08.862Z"
+>>>>>>> Stashed changes
     },
     "examples/bank-a/risk-engine/RiskDto.ts:PortfolioRiskDto": {
       "id": "examples/bank-a/risk-engine/RiskDto.ts:PortfolioRiskDto",
@@ -356,7 +376,11 @@
           "required": true
         }
       ],
+<<<<<<< Updated upstream
       "lastModified": "2025-11-13T03:49:20.180Z"
+=======
+      "lastModified": "2025-12-23T12:10:08.862Z"
+>>>>>>> Stashed changes
     },
     "examples/bank-a/risk-engine/RiskDto.ts:VaRDto": {
       "id": "examples/bank-a/risk-engine/RiskDto.ts:VaRDto",
@@ -404,7 +428,11 @@
           "required": true
         }
       ],
+<<<<<<< Updated upstream
       "lastModified": "2025-11-13T03:49:20.180Z"
+=======
+      "lastModified": "2025-12-23T12:10:08.862Z"
+>>>>>>> Stashed changes
     },
     "examples/bank-a/trade-core/TradeDto.ts:TradeDto": {
       "id": "examples/bank-a/trade-core/TradeDto.ts:TradeDto",
@@ -477,7 +505,11 @@
           "required": true
         }
       ],
+<<<<<<< Updated upstream
       "lastModified": "2025-11-13T03:49:20.182Z"
+=======
+      "lastModified": "2025-12-23T12:10:08.863Z"
+>>>>>>> Stashed changes
     },
     "examples/bank-a/trade-core/TradeDto.ts:OrderDto": {
       "id": "examples/bank-a/trade-core/TradeDto.ts:OrderDto",
@@ -540,7 +572,11 @@
           "required": true
         }
       ],
+<<<<<<< Updated upstream
       "lastModified": "2025-11-13T03:49:20.182Z"
+=======
+      "lastModified": "2025-12-23T12:10:08.863Z"
+>>>>>>> Stashed changes
     },
     "examples/bank-a/trade-core/TradeDto.ts:ExecutionReportDto": {
       "id": "examples/bank-a/trade-core/TradeDto.ts:ExecutionReportDto",
@@ -593,7 +629,11 @@
           "required": true
         }
       ],
+<<<<<<< Updated upstream
       "lastModified": "2025-11-13T03:49:20.182Z"
+=======
+      "lastModified": "2025-12-23T12:10:08.863Z"
+>>>>>>> Stashed changes
     }
   },
   "edges": {
@@ -648,5 +688,9 @@
     }
   },
   "version": "1.1.0",
+<<<<<<< Updated upstream
   "lastCrawl": "2025-11-13T03:49:20.182Z"
+=======
+  "lastCrawl": "2025-12-23T12:10:08.864Z"
+>>>>>>> Stashed changes
 }
