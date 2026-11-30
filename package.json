@@ -1,6 +1,6 @@
 {
   "name": "@natalietdg/dotto",
-  "version": "1.1.4",
+  "version": "1.1.5",
   "description": "Data Object Trace & Transparency Orchestrator - Enterprise-grade schema dependency analysis with optional proof backends",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -10,7 +10,8 @@
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "npm-shrinkwrap.json"
   ],
   "scripts": {
     "build": "tsc",
@@ -44,7 +45,6 @@
   "author": "Natalie Leong",
   "license": "MIT",
   "dependencies": {
-    "@hashgraph/sdk": "^2.54.0",
     "chalk": "^4.1.2",
     "commander": "^12.0.0",
     "dotenv": "^16.4.5",
@@ -53,12 +53,21 @@
     "archiver": "^7.0.1",
     "js-yaml": "^4.1.0"
   },
+  "peerDependencies": {
+    "@hashgraph/sdk": "^2.54.0"
+  },
+  "peerDependenciesMeta": {
+    "@hashgraph/sdk": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@types/node": "^20.11.5",
     "@types/archiver": "^6.0.2",
-    "@types/js-yaml": "^4.0.9"
+    "@types/js-yaml": "^4.0.9",
+    "@hashgraph/sdk": "^2.54.0"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.0.0"
   }
 }

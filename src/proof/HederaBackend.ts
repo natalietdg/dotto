@@ -6,19 +6,26 @@
 import { ProofBackend } from './ProofBackend';
 import { ProofRef, ProofEvent } from '../core/types';
 import { EpochManager, Epoch } from './EpochManager';
-import {
-  Client,
-  TopicMessageSubmitTransaction,
-  AccountId,
-  PrivateKey,
-} from '@hashgraph/sdk';
-import * as dotenv from 'dotenv';
+// Types only: the SDK is an optional peer dependency, loaded in initialize()
+import type { Client } from '@hashgraph/sdk';
 
-dotenv.config();
+type HederaSdk = typeof import('@hashgraph/sdk');
+
+/**
+ * Load @hashgraph/sdk on demand so crawl/scan run without it installed.
+ */
+async function loadHederaSdk(): Promise<HederaSdk> {
+  try {
+    return await import('@hashgraph/sdk');
+  } catch {
+    throw new Error('The Hedera backend needs @hashgraph/sdk. Install it with: npm install @hashgraph/sdk');
+  }
+}
 
 export class HederaBackend implements ProofBackend {
   readonly name = 'hedera';
   private client: Client | null = null;
+  private sdk: HederaSdk | null = null;
   private topicId: string;
   private epochManager: EpochManager;
   private batchMode: boolean;
@@ -30,6 +37,8 @@ export class HederaBackend implements ProofBackend {
   }
   
   async initialize(): Promise<void> {
+    (await import('dotenv')).config();
+    this.topicId = this.topicId || process.env.HEDERA_TOPIC_ID || '';
     const accountId = process.env.HEDERA_ACCOUNT_ID;
     const privateKey = process.env.HEDERA_PRIVATE_KEY;
     
@@ -43,6 +52,8 @@ export class HederaBackend implements ProofBackend {
       throw new Error('HEDERA_TOPIC_ID not configured in .env');
     }
     
+    this.sdk = await loadHederaSdk();
+    const { Client, AccountId, PrivateKey } = this.sdk;
     const network = process.env.HEDERA_NETWORK || 'testnet';
     this.client = network === 'testnet' 
       ? Client.forTestnet() 
@@ -92,7 +103,7 @@ export class HederaBackend implements ProofBackend {
       metadata: event.metadata,
     });
     
-    const transaction = new TopicMessageSubmitTransaction({
+    const transaction = new this.sdk!.TopicMessageSubmitTransaction({
       topicId: this.topicId,
       message: message,
     });
@@ -144,7 +155,7 @@ export class HederaBackend implements ProofBackend {
       })),
     });
     
-    const transaction = new TopicMessageSubmitTransaction({
+    const transaction = new this.sdk!.TopicMessageSubmitTransaction({
       topicId: this.topicId,
       message: message,
     });

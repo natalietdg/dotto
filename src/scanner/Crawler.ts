@@ -57,7 +57,15 @@ export class Crawler {
     this.apiScanner = new OpenAPIScanner();
   }
   
-  async crawl(options: { diff?: boolean; patterns?: string[] } = {}): Promise<CrawlResult> {
+  /**
+   * onUnreadableFile: called instead of throwing when a file fails to parse;
+   * the file then contributes no nodes.
+   */
+  async crawl(options: {
+    diff?: boolean;
+    patterns?: string[];
+    onUnreadableFile?: (relativePath: string, error: Error) => void;
+  } = {}): Promise<CrawlResult> {
     const startTime = Date.now();
     const patterns = options.patterns || loadIncludeGlobs();
     
@@ -80,10 +88,16 @@ export class Crawler {
       
       let scanResult: { nodes: GraphNode[]; edges: any[] };
       
-      if (file.match(/\.(json|yaml|yml)$/)) {
-        scanResult = await this.apiScanner.scan(file, fileHash);
-      } else {
-        scanResult = this.tsScanner.scan(file, fileHash);
+      try {
+        if (file.match(/\.(json|yaml|yml)$/)) {
+          scanResult = await this.apiScanner.scan(file, fileHash);
+        } else {
+          scanResult = this.tsScanner.scan(file, fileHash);
+        }
+      } catch (error) {
+        if (!options.onUnreadableFile) throw error;
+        options.onUnreadableFile(path.relative(process.cwd(), file), error as Error);
+        continue;
       }
       
       for (const node of scanResult.nodes) {

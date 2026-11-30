@@ -9,15 +9,28 @@ export interface SchemaDiff {
   nodeId: string;
   name: string;
   type: string;
-  changeType: 'added' | 'removed' | 'modified' | 'unchanged';
+  changeType: ChangeType;
   breaking: boolean;
   changes: SchemaChange[];
   oldVersion?: GraphNode;
   newVersion?: GraphNode;
 }
 
+// `moved`: same type and fields under a new file path; `endpoint_removed`: an API operation was deleted
+export type ChangeType = 'added' | 'removed' | 'modified' | 'unchanged' | 'moved' | 'endpoint_removed';
+
 export interface SchemaChange {
-  type: 'field_added' | 'field_removed' | 'field_type_changed' | 'field_required_changed' | 'intent_changed' | 'enum_value_changed';
+  type:
+    | 'field_added'
+    | 'field_removed'
+    | 'field_type_changed'
+    | 'field_required_changed'
+    | 'field_became_optional'
+    | 'intent_changed'
+    | 'enum_value_changed'
+    | 'endpoint_changed'
+    | 'endpoint_removed'
+    | 'type_moved';
   path: string;
   // Always strings: the field type, "required"/"optional", or the enum wire value
   oldValue?: string;
@@ -35,11 +48,13 @@ interface EnumMember {
 
 /**
  * Canonical form of a type string so formatting-only edits compare equal:
- * whitespace outside string literals dropped, `Array<T>` written as `T[]`,
- * top-level union members sorted.
+ * whitespace outside string literals dropped, 'x' written as "x",
+ * `Array<T>` written as `T[]`, top-level union members sorted.
+ * For an optional property, a top-level `undefined` member is dropped
+ * (`note?: string | undefined` is `note?: string`).
  */
-export function normaliseType(typeText: string): string {
-  let text = stripWhitespaceOutsideQuotes(typeText).replace(/^\|/, '');
+export function normaliseType(typeText: string, optional = false): string {
+  let text = canonicaliseStringLiterals(typeText).replace(/^\|/, '');
   let previous: string;
   do {
     previous = text;
@@ -47,26 +62,41 @@ export function normaliseType(typeText: string): string {
       splitTopLevel(inner, '|').length > 1 ? `(${inner})[]` : `${inner}[]`
     );
   } while (text !== previous);
-  return splitTopLevel(text, '|').sort().join('|');
+  const members = splitTopLevel(text, '|');
+  const kept = optional && members.length > 1 ? members.filter(m => m !== 'undefined') : members;
+  return kept.sort().join('|');
 }
 
-function stripWhitespaceOutsideQuotes(text: string): string {
+/**
+ * Drop whitespace outside string literals and rewrite '...' and "..."
+ * literals as JSON strings, so quote style never shows up as a change.
+ */
+function canonicaliseStringLiterals(text: string): string {
   let result = '';
-  let quote: string | null = null;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
-    if (quote) {
-      result += ch;
-      if (ch === '\\') { result += text[++i] ?? ''; continue; }
-      if (ch === quote) quote = null;
-    } else if (ch === '"' || ch === "'" || ch === '`') {
-      quote = ch;
-      result += ch;
+    if (ch === '"' || ch === "'" || ch === '`') {
+      let literal = '';
+      let j = i + 1;
+      for (; j < text.length && text[j] !== ch; j++) {
+        if (text[j] === '\\' && j + 1 < text.length) { literal += text[j] + text[++j]; continue; }
+        literal += text[j];
+      }
+      const raw = text.slice(i, j + 1);
+      result += ch === '`' ? raw : JSON.stringify(unescapeLiteral(literal));
+      i = j;
     } else if (!/\s/.test(ch)) {
       result += ch;
     }
   }
   return result;
+}
+
+// Value of a quoted literal's body: `it\'s` is `it's`
+function unescapeLiteral(body: string): string {
+  return body.replace(/\\(.)/g, (_match, escaped: string) =>
+    ({ n: '\n', t: '\t', r: '\r' } as Record<string, string>)[escaped] ?? escaped
+  );
 }
 
 function splitTopLevel(text: string, separator: string): string[] {
@@ -96,6 +126,32 @@ function splitTopLevel(text: string, separator: string): string[] {
   return parts;
 }
 
+/**
+ * Type plus anything stored beside it (decorator enum values), normalised.
+ */
+function comparableType(prop: PropertyInfo): string {
+  const enumPart = prop.enumValues ? `#enum(${[...prop.enumValues].sort().join(',')})` : '';
+  return normaliseType(prop.type, !prop.required) + enumPart;
+}
+
+/**
+ * Human label for a property path; OpenAPI operation fields read as
+ * parameters, request body and responses.
+ */
+function fieldLabel(name: string): string {
+  const param = name.match(/^param\.([^.]+)\.(.+)$/);
+  if (param) return `Parameter "${param[2]}" (${param[1]})`;
+  const response = name.match(/^response\.([^.]+)(?:\.(.+))?$/);
+  if (response) return response[2] ? `Response ${response[1]} field "${response[2]}"` : `Response ${response[1]}`;
+  if (name === 'body') return 'Request body';
+  if (name.startsWith('body.')) return `Request body field "${name.slice(5)}"`;
+  return `Property "${name}"`;
+}
+
+function lowerFirst(text: string): string {
+  return text.charAt(0).toLowerCase() + text.slice(1);
+}
+
 export class SchemaDiffer {
   
   /**
@@ -111,11 +167,11 @@ export class SchemaDiffer {
     const type = (newNode || oldNode)!.type;
     
     // Determine change type
-    let changeType: 'added' | 'removed' | 'modified' | 'unchanged';
+    let changeType: ChangeType;
     if (!oldNode) {
       changeType = 'added';
     } else if (!newNode) {
-      changeType = 'removed';
+      changeType = type === 'api' ? 'endpoint_removed' : 'removed';
     } else if (oldNode.fileHash === newNode.fileHash) {
       changeType = 'unchanged';
     } else {
@@ -124,8 +180,23 @@ export class SchemaDiffer {
     
     const changes: SchemaChange[] = [];
     
+    if (oldNode && !newNode && type === 'api') {
+      const endpoint = `${oldNode.metadata?.method ?? ''} ${oldNode.metadata?.path ?? name}`.trim();
+      changes.push({
+        type: 'endpoint_removed',
+        path: '@endpoint',
+        oldValue: endpoint,
+        breaking: true,
+        description: `Endpoint ${endpoint} (${name}) was removed`,
+      });
+    }
+    
     // Compare properties if both versions exist
     if (oldNode && newNode) {
+      if (type === 'api') {
+        changes.push(...this.compareEndpoint(oldNode, newNode));
+      }
+      
       const propertyChanges = this.compareProperties(
         oldNode.properties || [],
         newNode.properties || []
@@ -170,7 +241,31 @@ export class SchemaDiffer {
   }
   
   /**
-   * Compare properties between two schema versions
+   * HTTP path or method of an operation changed (same operationId): breaking.
+   */
+  private compareEndpoint(oldNode: GraphNode, newNode: GraphNode): SchemaChange[] {
+    const changes: SchemaChange[] = [];
+    for (const key of ['path', 'method'] as const) {
+      const oldValue = oldNode.metadata?.[key];
+      const newValue = newNode.metadata?.[key];
+      if (oldValue !== newValue) {
+        changes.push({
+          type: 'endpoint_changed',
+          path: `@${key}`,
+          oldValue,
+          newValue,
+          breaking: true,
+          description: `Endpoint ${key} changed from ${oldValue} to ${newValue} (breaking)`,
+        });
+      }
+    }
+    return changes;
+  }
+  
+  /**
+   * Compare properties between two schema versions.
+   * Direction (OpenAPI operations only) decides what breaks:
+   * request side breaks when the server demands more, response side when it promises less.
    */
   private compareProperties(oldProps: PropertyInfo[], newProps: PropertyInfo[]): SchemaChange[] {
     const changes: SchemaChange[] = [];
@@ -186,7 +281,7 @@ export class SchemaDiffer {
           oldValue: oldProp.type,
           required: oldProp.required,
           breaking: true,
-          description: `Property "${name}" was removed`,
+          description: `${fieldLabel(name)} was removed`,
         });
       }
     }
@@ -196,8 +291,8 @@ export class SchemaDiffer {
       const oldProp = oldPropMap.get(name);
       
       if (!oldProp) {
-        // Property added
-        const breaking = newProp.required === true;
+        // A new response field or status code never breaks a reader
+        const breaking = newProp.required === true && newProp.direction !== 'response';
         changes.push({
           type: 'field_added',
           path: name,
@@ -205,28 +300,18 @@ export class SchemaDiffer {
           required: newProp.required,
           breaking,
           description: breaking
-            ? `Required property "${name}" was added (breaking)`
-            : `Optional property "${name}" was added`,
+            ? `Required ${lowerFirst(fieldLabel(name))} was added (breaking)`
+            : `${newProp.required ? 'Required' : 'Optional'} ${lowerFirst(fieldLabel(name))} was added`,
         });
       } else {
         // Check for type changes
-        if (normaliseType(oldProp.type) !== normaliseType(newProp.type)) {
+        if (comparableType(oldProp) !== comparableType(newProp)) {
           changes.push(this.describeTypeChange(name, oldProp, newProp));
         }
         
         // Check for required changes
         if (oldProp.required !== newProp.required) {
-          const breaking = newProp.required === true;
-          changes.push({
-            type: 'field_required_changed',
-            path: name,
-            oldValue: oldProp.required ? 'required' : 'optional',
-            newValue: newProp.required ? 'required' : 'optional',
-            breaking,
-            description: breaking
-              ? `Property "${name}" is now required (breaking)`
-              : `Property "${name}" is now optional`,
-          });
+          changes.push(this.describeRequiredChange(name, oldProp, newProp));
         }
       }
     }
@@ -235,16 +320,56 @@ export class SchemaDiffer {
   }
   
   /**
+   * optional → required breaks writers (unless response side);
+   * required → optional breaks readers (unless request side).
+   */
+  private describeRequiredChange(name: string, oldProp: PropertyInfo, newProp: PropertyInfo): SchemaChange {
+    const oldValue = oldProp.required ? 'required' : 'optional';
+    const newValue = newProp.required ? 'required' : 'optional';
+    const label = fieldLabel(name);
+    if (newProp.required) {
+      const breaking = newProp.direction !== 'response';
+      return {
+        type: 'field_required_changed',
+        path: name,
+        oldValue,
+        newValue,
+        breaking,
+        description: breaking ? `${label} is now required (breaking)` : `${label} is now required`,
+      };
+    }
+    if (newProp.direction === 'request') {
+      return {
+        type: 'field_required_changed',
+        path: name,
+        oldValue,
+        newValue,
+        breaking: false,
+        description: `${label} is now optional`,
+      };
+    }
+    return {
+      type: 'field_became_optional',
+      path: name,
+      oldValue,
+      newValue,
+      breaking: true,
+      description: `${label} is now optional; readers that expect it may break`,
+    };
+  }
+  
+  /**
    * Type change; only adding enum values (nothing else changed) is non-breaking.
    */
   private describeTypeChange(name: string, oldProp: PropertyInfo, newProp: PropertyInfo): SchemaChange {
+    const label = fieldLabel(name);
     const change: SchemaChange = {
       type: 'field_type_changed',
       path: name,
       oldValue: oldProp.type,
       newValue: newProp.type,
       breaking: true,
-      description: `Property "${name}" type changed from "${oldProp.type}" to "${newProp.type}"`,
+      description: `${label} type changed from "${oldProp.type}" to "${newProp.type}"`,
     };
     
     const oldEnum = oldProp.enumValues;
@@ -256,15 +381,15 @@ export class SchemaDiffer {
         oldProp.format === newProp.format &&
         !!oldProp.nullable === !!newProp.nullable;
       if (removed.length > 0) {
-        change.description = `Property "${name}" enum value(s) removed: ${removed.join(', ')}`;
+        change.description = `${label} enum value(s) removed: ${removed.join(', ')}`;
       } else if (restUnchanged) {
         change.breaking = false;
-        change.description = `Property "${name}" enum value(s) added: ${added.join(', ')}`;
+        change.description = `${label} enum value(s) added: ${added.join(', ')}`;
       }
     } else if (!oldProp.nullable && newProp.nullable) {
-      change.description = `Property "${name}" is now nullable (${oldProp.type} → ${newProp.type})`;
+      change.description = `${label} is now nullable (${oldProp.type} → ${newProp.type})`;
     } else if (oldProp.ref && newProp.ref && oldProp.ref !== newProp.ref) {
-      change.description = `Property "${name}" $ref changed from ${oldProp.ref} to ${newProp.ref}`;
+      change.description = `${label} $ref changed from ${oldProp.ref} to ${newProp.ref}`;
     }
     return change;
   }
@@ -357,6 +482,13 @@ export class SchemaDiffer {
   diffMany(oldNodes: Map<string, GraphNode>, newNodes: Map<string, GraphNode>): SchemaDiff[] {
     const diffs: SchemaDiff[] = [];
     const allNodeIds = new Set([...oldNodes.keys(), ...newNodes.keys()]);
+    const moves = this.pairMovedNodes(oldNodes, newNodes);
+    
+    for (const [oldId, newId] of moves) {
+      allNodeIds.delete(oldId);
+      allNodeIds.delete(newId);
+      diffs.push(this.describeMove(oldNodes.get(oldId)!, newNodes.get(newId)!));
+    }
     
     for (const nodeId of allNodeIds) {
       const oldNode = oldNodes.get(nodeId);
@@ -371,6 +503,46 @@ export class SchemaDiffer {
     }
     
     return diffs;
+  }
+  
+  /**
+   * Removed + added node pairs with the same name, kind and fields: a file move.
+   * Returns old id → new id; a name with several candidates is left unpaired.
+   */
+  private pairMovedNodes(oldNodes: Map<string, GraphNode>, newNodes: Map<string, GraphNode>): Map<string, string> {
+    const removed = [...oldNodes.values()].filter(n => !newNodes.has(n.id));
+    const added = [...newNodes.values()].filter(n => !oldNodes.has(n.id));
+    const moves = new Map<string, string>();
+    for (const oldNode of removed) {
+      const candidates = added.filter(n =>
+        n.name === oldNode.name && n.type === oldNode.type && this.diff(oldNode, n).changes.length === 0
+      );
+      const sameNameRemoved = removed.filter(n => n.name === oldNode.name && n.type === oldNode.type);
+      if (candidates.length === 1 && sameNameRemoved.length === 1) {
+        moves.set(oldNode.id, candidates[0].id);
+      }
+    }
+    return moves;
+  }
+  
+  private describeMove(oldNode: GraphNode, newNode: GraphNode): SchemaDiff {
+    return {
+      nodeId: newNode.id,
+      name: newNode.name,
+      type: newNode.type,
+      changeType: 'moved',
+      breaking: false,
+      changes: [{
+        type: 'type_moved',
+        path: '@file',
+        oldValue: oldNode.filePath,
+        newValue: newNode.filePath,
+        breaking: false,
+        description: `Moved from ${oldNode.filePath} to ${newNode.filePath}`,
+      }],
+      oldVersion: oldNode,
+      newVersion: newNode,
+    };
   }
   
   /**

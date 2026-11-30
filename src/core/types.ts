@@ -28,6 +28,8 @@ export interface PropertyInfo {
   enumValues?: string[];
   format?: string;
   ref?: string;
+  // OpenAPI operation fields: request side (params, body) or response side
+  direction?: 'request' | 'response';
 }
 
 export interface GraphEdge {

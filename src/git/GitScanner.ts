@@ -5,8 +5,10 @@
 
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import { GraphEngine } from '../graph/GraphEngine';
-import { Crawler } from '../scanner/Crawler';
+import { Crawler, loadIncludeGlobs } from '../scanner/Crawler';
 import { SchemaDiffer, SchemaDiff } from '../diff/SchemaDiffer';
 import { GraphNode } from '../core/types';
 
@@ -17,9 +19,6 @@ export interface GitComparisonResult {
   filesChanged: string[];
   schemaFilesScanned?: number;
 }
-
-const BASELINE_GRAPH_PATH = '.dotto-baseline.json';
-const HEAD_GRAPH_PATH = '.dotto-head.json';
 
 export class GitScanner {
   private repoPath: string;
@@ -112,45 +111,76 @@ export class GitScanner {
   }
   
   /**
-   * Crawl the working tree into a fresh temp graph and return its nodes.
+   * Crawl `dir` (a checkout) into a throwaway graph and return its nodes.
+   * Globs come from the caller's working tree so an uncommitted .dotto/config.json applies.
    */
-  private async crawlSnapshot(graphPath: string): Promise<{ nodes: Map<string, GraphNode>; filesScanned: number }> {
-    this.removeTempGraph(graphPath);
-    const engine = new GraphEngine(graphPath);
-    const result = await new Crawler(engine).crawl();
-    return {
-      nodes: new Map(engine.getAllNodes().map(n => [n.id, n])),
-      filesScanned: result.filesScanned,
-    };
-  }
-
-  private removeTempGraph(graphPath: string): void {
-    if (fs.existsSync(graphPath)) fs.unlinkSync(graphPath);
-  }
-
-  private removeTempGraphs(): void {
+  private async crawlDirectory(
+    dir: string,
+    patterns: string[],
+    onUnreadableFile?: (relativePath: string, error: Error) => void
+  ): Promise<{ nodes: Map<string, GraphNode>; filesScanned: number }> {
+    const graphDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dotto-graph-'));
+    const originalCwd = process.cwd();
     try {
-      this.removeTempGraph(BASELINE_GRAPH_PATH);
-      this.removeTempGraph(HEAD_GRAPH_PATH);
-    } catch {
-      // Temp files are best-effort cleanup
+      // Scanners name nodes relative to process.cwd()
+      process.chdir(dir);
+      const engine = new GraphEngine(path.join(graphDir, 'graph.json'));
+      const result = await new Crawler(engine).crawl({ patterns, onUnreadableFile });
+      return {
+        nodes: new Map(engine.getAllNodes().map(n => [n.id, n])),
+        filesScanned: result.filesScanned,
+      };
+    } finally {
+      process.chdir(originalCwd);
+      fs.rmSync(graphDir, { recursive: true, force: true });
     }
+  }
+
+  /**
+   * Crawl `commit` in a temporary `git worktree`; the caller's checkout is never touched.
+   */
+  private async crawlCommit(
+    commit: string,
+    patterns: string[],
+    onUnreadableFile?: (relativePath: string, error: Error) => void
+  ): Promise<{ nodes: Map<string, GraphNode>; filesScanned: number }> {
+    const worktreeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dotto-worktree-')));
+    // Hooks off: a post-checkout hook must not run for a throwaway checkout
+    this.runGit(['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '--quiet', '--detach', worktreeDir, commit]);
+    try {
+      // Same subfolder of the repo as the caller's cwd, so node ids match
+      const subfolder = this.runGit(['rev-parse', '--show-prefix']);
+      return await this.crawlDirectory(path.join(worktreeDir, subfolder), patterns, onUnreadableFile);
+    } finally {
+      this.removeWorktree(worktreeDir);
+    }
+  }
+
+  private removeWorktree(worktreeDir: string): void {
+    try {
+      this.runGit(['worktree', 'remove', '--force', worktreeDir]);
+    } catch {
+      // Fall back to deleting the folder; prune drops git's record of it
+      fs.rmSync(worktreeDir, { recursive: true, force: true });
+      try { this.runGit(['worktree', 'prune']); } catch { /* best effort */ }
+    }
+  }
+
+  /**
+   * Base side of a comparison. A file that no longer parses at base is
+   * treated as absent (its types count as added), so the PR that fixes it can pass.
+   */
+  private async crawlBase(commit: string, patterns: string[]) {
+    return this.crawlCommit(commit, patterns, (relativePath, error) => {
+      console.warn(`Warning: ${relativePath} could not be read at base ${commit.substring(0, 8)}; treating it as absent (${error.message.split('\n')[0]})`);
+    });
   }
 
   /**
    * Compare schemas between two commits
    */
   async compareCommits(baseCommit: string, headCommit: string = 'HEAD'): Promise<GitComparisonResult> {
-    const filesChanged = this.getChangedFiles(baseCommit, headCommit);
-    
-    try {
-      const base = await this.crawlSnapshot(BASELINE_GRAPH_PATH);
-      const head = await this.crawlSnapshot(HEAD_GRAPH_PATH);
-      const diffs = new SchemaDiffer().diffMany(base.nodes, head.nodes);
-      return { baseCommit, headCommit, diffs, filesChanged, schemaFilesScanned: head.filesScanned };
-    } finally {
-      this.removeTempGraphs();
-    }
+    return this.scanCommitRange(baseCommit, headCommit);
   }
   
   /**
@@ -168,23 +198,12 @@ export class GitScanner {
       return { baseCommit, headCommit, diffs: [], filesChanged: [], schemaFilesScanned: 0 };
     }
     
-    // Restore target: the branch name, or the sha when HEAD is detached
-    const currentBranch = this.getCurrentBranch();
-    const restoreRef = currentBranch === 'HEAD' ? this.getCurrentCommit() : currentBranch;
+    const patterns = loadIncludeGlobs(this.repoPath);
+    const base = await this.crawlBase(baseCommit, patterns);
+    const head = await this.crawlCommit(headCommit, patterns);
     
-    try {
-      this.runGit(['checkout', '--quiet', baseCommit]);
-      const base = await this.crawlSnapshot(BASELINE_GRAPH_PATH);
-      
-      this.runGit(['checkout', '--quiet', headCommit]);
-      const head = await this.crawlSnapshot(HEAD_GRAPH_PATH);
-      
-      const diffs = new SchemaDiffer().diffMany(base.nodes, head.nodes);
-      return { baseCommit, headCommit, diffs, filesChanged, schemaFilesScanned: head.filesScanned };
-    } finally {
-      this.removeTempGraphs();
-      this.runGit(['checkout', '--quiet', restoreRef]);
-    }
+    const diffs = new SchemaDiffer().diffMany(base.nodes, head.nodes);
+    return { baseCommit, headCommit, diffs, filesChanged, schemaFilesScanned: head.filesScanned };
   }
   
   /**
@@ -205,35 +224,19 @@ export class GitScanner {
       };
     }
     
-    // Stash current changes temporarily
-    const hasStash = this.stashChanges();
-    let stashRestored = false;
+    const patterns = loadIncludeGlobs(this.repoPath);
+    const base = await this.crawlBase(headCommit, patterns);
+    // The working tree is only read, never stashed or checked out
+    const head = await this.crawlDirectory(this.repoPath, patterns);
+    const diffs = new SchemaDiffer().diffMany(base.nodes, head.nodes);
     
-    try {
-      // Scan baseline (HEAD - committed version)
-      const base = await this.crawlSnapshot(BASELINE_GRAPH_PATH);
-      
-      if (hasStash) {
-        this.unstashChanges();
-        stashRestored = true;
-      }
-      
-      const head = await this.crawlSnapshot(HEAD_GRAPH_PATH);
-      const diffs = new SchemaDiffer().diffMany(base.nodes, head.nodes);
-      
-      return {
-        baseCommit: headCommit,
-        headCommit: 'working-directory',
-        diffs,
-        filesChanged,
-        schemaFilesScanned: head.filesScanned,
-      };
-    } finally {
-      this.removeTempGraphs();
-      if (hasStash && !stashRestored) {
-        this.unstashChanges();
-      }
-    }
+    return {
+      baseCommit: headCommit,
+      headCommit: 'working-directory',
+      diffs,
+      filesChanged,
+      schemaFilesScanned: head.filesScanned,
+    };
   }
   
   /**
@@ -269,29 +272,6 @@ export class GitScanner {
       .split('\n')
       .filter(f => f.trim())
       .filter(f => this.isSchemaFile(f));
-  }
-  
-  /**
-   * Stash current changes
-   */
-  private stashChanges(): boolean {
-    try {
-      this.runGit(['stash', 'push', '-u', '-m', 'dotto-temp-scan']);
-      return true;
-    } catch (error) {
-      return false;
-    }
-  }
-  
-  /**
-   * Unstash changes
-   */
-  private unstashChanges(): void {
-    try {
-      this.runGit(['stash', 'pop']);
-    } catch (error) {
-      console.warn('Warning: Failed to restore stashed changes');
-    }
   }
   
   /**

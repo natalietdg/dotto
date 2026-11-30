@@ -121,6 +121,25 @@ export class TypeScriptScanner {
       });
     });
     
+    // Heritage: class OrderDto extends PartialType(BaseDto) gives BaseDto → OrderDto
+    nodes.forEach(targetNode => {
+      const heritage: string[] = targetNode.metadata?.heritage || [];
+      heritage.forEach(baseName => {
+        const baseFilePath = referencedTypes.get(baseName);
+        if (!baseFilePath) return;
+        const sourceNodeId = `${baseFilePath}:${baseName}`;
+        if (sourceNodeId === targetNode.id) return;
+        edges.push({
+          id: `${sourceNodeId}-extended-by-${targetNode.id}`,
+          source: sourceNodeId,
+          target: targetNode.id,
+          type: 'extends',
+          confidence: 1.0,
+          metadata: { layer: 'heritage' },
+        });
+      });
+    });
+    
     // Layer 1: Field-level via transparent schema references
     // If OrderDto.total: Money, create field-path edges for each Money field
     if (this.graphEngine) {
@@ -200,7 +219,7 @@ export class TypeScriptScanner {
       filePath,
       fileHash,
       intent,
-      metadata: { kind: 'interface' },
+      metadata: { kind: 'interface', heritage: this.extractHeritageNames(node) },
       properties,
       lastModified: new Date().toISOString(),
     };
@@ -223,7 +242,7 @@ export class TypeScriptScanner {
       filePath,
       fileHash,
       intent,
-      metadata: { kind: 'class' },
+      metadata: { kind: 'class', heritage: this.extractHeritageNames(node) },
       properties,
       lastModified: new Date().toISOString(),
     };
@@ -314,13 +333,16 @@ export class TypeScriptScanner {
       if (ts.isPropertySignature(member) || ts.isPropertyDeclaration(member)) {
         if (member.name) {
           const name = member.name.getText(sourceFile);
-          const type = member.type ? member.type.getText(sourceFile) : 'any';
+          const declaredType = member.type ? member.type.getText(sourceFile) : 'any';
           const required = !member.questionToken && !this.hasOptionalDecorator(member, sourceFile);
+          const { nullable, enumValues } = this.readApiPropertyOptions(member, sourceFile);
+          // Same folding as OpenAPI: a nullable field's type includes null
+          const type = nullable ? `${declaredType} | null` : declaredType;
           
           // Extract JSDoc comment for field-level intent
           const description = this.extractPropertyDescription(member, sourceFile);
           
-          properties.push({ name, type, required, description });
+          properties.push({ name, type, required, description, nullable, enumValues });
         }
       }
     });
@@ -332,21 +354,76 @@ export class TypeScriptScanner {
    * NestJS: @IsOptional(), @ApiPropertyOptional() or @ApiProperty({ required: false }).
    */
   private hasOptionalDecorator(member: ts.Node, sourceFile: ts.SourceFile): boolean {
-    const decorators = ts.canHaveDecorators(member) ? ts.getDecorators(member) || [] : [];
-    return decorators.some(decorator => {
-      const call = decorator.expression;
-      if (!ts.isCallExpression(call)) return false;
-      const decoratorName = call.expression.getText(sourceFile);
+    return this.getDecoratorCalls(member, sourceFile).some(({ decoratorName, options }) => {
       if (decoratorName === 'IsOptional' || decoratorName === 'ApiPropertyOptional') return true;
       if (decoratorName !== 'ApiProperty') return false;
-      const options = call.arguments[0];
-      if (!options || !ts.isObjectLiteralExpression(options)) return false;
-      return options.properties.some(prop =>
-        ts.isPropertyAssignment(prop) &&
-        prop.name.getText(sourceFile) === 'required' &&
-        prop.initializer.kind === ts.SyntaxKind.FalseKeyword
-      );
+      return options.get('required')?.kind === ts.SyntaxKind.FalseKeyword;
     });
+  }
+  
+  /**
+   * `nullable: true` and `enum: [...]` from @ApiProperty / @ApiPropertyOptional options.
+   */
+  private readApiPropertyOptions(
+    member: ts.Node,
+    sourceFile: ts.SourceFile
+  ): { nullable?: boolean; enumValues?: string[] } {
+    let nullable: boolean | undefined;
+    let enumValues: string[] | undefined;
+    for (const { decoratorName, options } of this.getDecoratorCalls(member, sourceFile)) {
+      if (decoratorName !== 'ApiProperty' && decoratorName !== 'ApiPropertyOptional') continue;
+      if (options.get('nullable')?.kind === ts.SyntaxKind.TrueKeyword) nullable = true;
+      const enumOption = options.get('enum');
+      if (enumOption && ts.isArrayLiteralExpression(enumOption)) {
+        enumValues = enumOption.elements.map(element =>
+          ts.isStringLiteralLike(element) ? element.text : element.getText(sourceFile)
+        );
+      }
+    }
+    return { nullable, enumValues };
+  }
+  
+  /**
+   * Each decorator call on a member, with its first-argument object options by key.
+   */
+  private getDecoratorCalls(
+    member: ts.Node,
+    sourceFile: ts.SourceFile
+  ): Array<{ decoratorName: string; options: Map<string, ts.Expression> }> {
+    const decorators = ts.canHaveDecorators(member) ? ts.getDecorators(member) || [] : [];
+    return decorators.flatMap(decorator => {
+      const call = decorator.expression;
+      if (!ts.isCallExpression(call)) return [];
+      const options = new Map<string, ts.Expression>();
+      const firstArg = call.arguments[0];
+      if (firstArg && ts.isObjectLiteralExpression(firstArg)) {
+        for (const prop of firstArg.properties) {
+          if (ts.isPropertyAssignment(prop)) options.set(prop.name.getText(sourceFile), prop.initializer);
+        }
+      }
+      return [{ decoratorName: call.expression.getText(sourceFile), options }];
+    });
+  }
+  
+  /**
+   * Names a class or interface builds on: `extends Base`, `implements Shape`,
+   * and NestJS mapped types `PartialType(Base)`, `PickType(Base, [...])`, `IntersectionType(A, B)`.
+   */
+  private extractHeritageNames(
+    node: ts.ClassDeclaration | ts.InterfaceDeclaration
+  ): string[] {
+    const names: string[] = [];
+    const collect = (expression: ts.Expression) => {
+      if (ts.isIdentifier(expression)) {
+        names.push(expression.text);
+      } else if (ts.isCallExpression(expression)) {
+        expression.arguments.forEach(collect);
+      }
+    };
+    for (const clause of node.heritageClauses || []) {
+      for (const heritageType of clause.types) collect(heritageType.expression);
+    }
+    return names;
   }
   
   private extractPropertyDescription(node: ts.Node, sourceFile: ts.SourceFile): string | undefined {

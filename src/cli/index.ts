@@ -19,7 +19,7 @@ const program = new Command();
 program
   .name('dotto')
   .description('dotto - Enterprise-grade schema dependency analysis')
-  .version('1.1.4');
+  .version('1.1.5');
 
 program
   .command('init')
