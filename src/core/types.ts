@@ -23,6 +23,11 @@ export interface PropertyInfo {
   type: string;
   required: boolean;
   description?: string;
+  // OpenAPI detail, also folded into `type` so a plain type compare sees it
+  nullable?: boolean;
+  enumValues?: string[];
+  format?: string;
+  ref?: string;
 }
 
 export interface GraphEdge {
@@ -47,6 +52,7 @@ export interface CrawlResult {
   removed: string[]; // Node IDs
   unchanged: number;
   duration: number; // ms
+  filesScanned: number;
 }
 
 export interface ImpactAnalysis {

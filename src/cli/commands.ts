@@ -3,6 +3,7 @@
  */
 
 import chalk from 'chalk';
+import * as fs from 'fs';
 import { GraphEngine } from '../graph/GraphEngine';
 import { Crawler } from '../scanner/Crawler';
 import { ImpactAnalyzer } from '../analysis/ImpactAnalyzer';
@@ -39,6 +40,7 @@ export async function crawlCommand(options: { diff?: boolean }): Promise<void> {
   const result = await crawler.crawl({ diff: options.diff });
   
   console.log(chalk.green(`✓ Crawl complete in ${result.duration}ms\n`));
+  printSchemaFileCount(result.filesScanned);
   console.log(chalk.gray('Results:'));
   console.log(chalk.green(`  + Added: ${result.added.length}`));
   console.log(chalk.yellow(`  ~ Modified: ${result.modified.length}`));
@@ -106,6 +108,18 @@ export async function graphCommand(options: { html?: boolean; output?: string })
   console.log(chalk.gray(`Open in browser: file://${process.cwd()}/${outputPath}\n`));
 }
 
+// dotto scan exit codes
+export const SCAN_EXIT_NO_BREAKING = 0;
+export const SCAN_EXIT_BREAKING = 1;
+export const SCAN_EXIT_FAILED = 2;
+
+function printSchemaFileCount(count: number): void {
+  console.log(chalk.gray(`Scanned ${count} schema file(s)`));
+  if (count === 0) {
+    console.log(chalk.yellow('⚠️  No schema files matched. Add globs to .dotto/config.json {"include": [...]}'));
+  }
+}
+
 export async function scanCommand(options: { base?: string }): Promise<void> {
   console.log(chalk.cyan('\n🔍 Scanning repository for schema changes...\n'));
   
@@ -116,34 +130,17 @@ export async function scanCommand(options: { base?: string }): Promise<void> {
     const currentCommit = gitScanner.getCurrentCommit();
     console.log(chalk.gray(`Current commit: ${currentCommit.substring(0, 8)}\n`));
     
-    // Scan for changes
-    const result = options.base 
-      ? await gitScanner.scanCommitRange(options.base, 'HEAD')
-      : await gitScanner.scanUncommittedChanges();
+    // Throws "No base commit" for an empty --base, or a fetch-depth hint if it is missing
+    gitScanner.verifyCommit(options.base ?? '');
+    const result = await gitScanner.scanCommitRange(options.base!, 'HEAD');
+    if (result.filesChanged.length > 0) {
+      printSchemaFileCount(result.schemaFilesScanned ?? 0);
+    }
     
     // Format and display diff report
     const differ = new SchemaDiffer();
     const report = differ.formatDiffReport(result.diffs);
     console.log(report);
-    
-    // Save diffs to file for viewer
-    const fs = require('fs');
-    const diffData = {
-      timestamp: new Date().toISOString(),
-      baseCommit: result.baseCommit,
-      headCommit: result.headCommit,
-      diffs: result.diffs.map(d => ({
-        nodeId: d.nodeId,
-        name: d.name,
-        type: d.type,
-        changeType: d.changeType,
-        breaking: d.breaking,
-        changes: d.changes,
-      })),
-      filesChanged: result.filesChanged,
-    };
-    fs.writeFileSync('drift.json', JSON.stringify(diffData, null, 2));
-    console.log(chalk.gray('💾 Saved drift report to drift.json\n'));
     
     // Capture intent for breaking changes
     const hasBreaking = result.diffs.some(d => d.breaking);
@@ -172,6 +169,24 @@ export async function scanCommand(options: { base?: string }): Promise<void> {
     const certPath = DriftCertificateGenerator.save(certificate);
     console.log(chalk.gray(`📜 Saved drift certificate to ${certPath}\n`));
     
+    // Written last, so a failed scan never leaves a fresh drift.json
+    const diffData = {
+      timestamp: new Date().toISOString(),
+      baseCommit: result.baseCommit,
+      headCommit: result.headCommit,
+      diffs: result.diffs.map(d => ({
+        nodeId: d.nodeId,
+        name: d.name,
+        type: d.type,
+        changeType: d.changeType,
+        breaking: d.breaking,
+        changes: d.changes,
+      })),
+      filesChanged: result.filesChanged,
+    };
+    fs.writeFileSync('drift.json', JSON.stringify(diffData, null, 2));
+    console.log(chalk.gray('💾 Saved drift report to drift.json\n'));
+    
     // Show impacted files
     if (result.filesChanged.length > 0) {
       console.log(chalk.gray(`\n📁 Files changed: ${result.filesChanged.length}`));
@@ -183,18 +198,18 @@ export async function scanCommand(options: { base?: string }): Promise<void> {
       }
     }
     
-    // Exit with error code if breaking changes found
     if (hasBreaking) {
       console.log(chalk.red('❌ Breaking changes detected\n'));
-      process.exit(1);
+      process.exitCode = SCAN_EXIT_BREAKING;
+      return;
     } else if (result.diffs.length > 0) {
       console.log(chalk.yellow('⚠️  Non-breaking changes detected\n'));
-    } else {
-      console.log(chalk.green('✓ No schema changes detected\n'));
     }
+    process.exitCode = SCAN_EXIT_NO_BREAKING;
   } catch (error) {
-    console.log(chalk.red(`\n❌ ${(error as Error).message}\n`));
-    process.exit(1);
+    console.error(chalk.red(`\n❌ Scan failed: ${(error as Error).message}\n`));
+    console.error(chalk.gray('drift.json was not written.\n'));
+    process.exitCode = SCAN_EXIT_FAILED;
   }
 }
 

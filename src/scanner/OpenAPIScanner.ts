@@ -5,7 +5,7 @@
 
 import * as fs from 'fs';
 import * as yaml from 'js-yaml';
-import { GraphNode, GraphEdge } from '../core/types';
+import { GraphNode, GraphEdge, PropertyInfo } from '../core/types';
 
 export class OpenAPIScanner {
   
@@ -23,7 +23,7 @@ export class OpenAPIScanner {
     const edges: GraphEdge[] = [];
     
     // Extract schemas/components
-    if (spec.components?.schemas) {
+    if (spec?.components?.schemas) {
       for (const [name, schema] of Object.entries(spec.components.schemas)) {
         const node = this.parseSchema(name, schema as any, relativePath, fileHash);
         nodes.push(node);
@@ -31,7 +31,7 @@ export class OpenAPIScanner {
     }
     
     // Extract API endpoints
-    if (spec.paths) {
+    if (spec?.paths) {
       for (const [pathStr, pathItem] of Object.entries(spec.paths)) {
         for (const [method, operation] of Object.entries(pathItem as any)) {
           if (['get', 'post', 'put', 'delete', 'patch'].includes(method)) {
@@ -58,12 +58,12 @@ export class OpenAPIScanner {
   }
   
   private parseSchema(name: string, schema: any, filePath: string, fileHash: string): GraphNode {
-    const properties = schema.properties 
+    const properties: PropertyInfo[] = schema.properties
       ? Object.entries(schema.properties).map(([propName, propSchema]: [string, any]) => ({
           name: propName,
-          type: propSchema.type || 'object',
           required: schema.required?.includes(propName) || false,
-          description: propSchema.description,
+          description: propSchema?.description,
+          ...this.describePropertyType(propSchema || {}),
         }))
       : [];
     
@@ -80,6 +80,40 @@ export class OpenAPIScanner {
       properties,
       lastModified: new Date().toISOString(),
     };
+  }
+  
+  /**
+   * Fold $ref, format, enum and nullable into one comparable type string,
+   * e.g. `$ref:Customer`, `string<date-time>`, `"open" | "paid" | null`.
+   */
+  private describePropertyType(propSchema: any): Pick<PropertyInfo, 'type' | 'nullable' | 'enumValues' | 'format' | 'ref'> {
+    const ref = this.refName(propSchema.$ref);
+    const format = typeof propSchema.format === 'string' ? propSchema.format : undefined;
+    const enumValues = Array.isArray(propSchema.enum) ? propSchema.enum.map((v: unknown) => String(v)) : undefined;
+    const typeList = Array.isArray(propSchema.type) ? propSchema.type : [propSchema.type];
+    // OpenAPI 3.0 `nullable: true`, or 3.1 `type: [x, "null"]`
+    const nullable = propSchema.nullable === true || typeList.includes('null') || undefined;
+    
+    let type: string;
+    if (ref) {
+      type = `$ref:${ref}`;
+    } else if (enumValues) {
+      type = enumValues.map((v: string) => JSON.stringify(v)).join(' | ');
+    } else if (typeList[0] === 'array' && propSchema.items) {
+      const itemType = this.describePropertyType(propSchema.items).type;
+      type = itemType.includes('|') ? `(${itemType})[]` : `${itemType}[]`;
+    } else {
+      type = typeList.filter((t: unknown) => t && t !== 'null').join(' | ') || 'object';
+    }
+    if (format) type = `${type}<${format}>`;
+    if (nullable) type = `${type} | null`;
+    
+    return { type, nullable, enumValues, format, ref };
+  }
+  
+  private refName(ref: unknown): string | undefined {
+    if (typeof ref !== 'string') return undefined;
+    return ref.split('/').pop();
   }
   
   private parseOperation(

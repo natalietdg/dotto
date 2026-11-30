@@ -85,18 +85,25 @@ export class TypeScriptScanner {
     
     visit(sourceFile);
     
+    // Types declared in this file can be referenced like imported ones
+    const referencedTypes = new Map(importedTypes);
+    nodes.forEach(node => {
+      if (!referencedTypes.has(node.name)) referencedTypes.set(node.name, relativePath);
+    });
+    
     // Layer 0: Type-level edges (cheap + reliable)
     // If OrderDto has property trade: TradeDto, create edge TradeDto → OrderDto
     nodes.forEach(targetNode => {
       if (!targetNode.properties) return;
       
       targetNode.properties.forEach(prop => {
-        importedTypes.forEach((importFilePath, typeName) => {
+        referencedTypes.forEach((importFilePath, typeName) => {
           // Extract base type from complex types: TradeDto[], TradeDto | null, Record<string, TradeDto>
           const baseType = this.extractBaseType(prop.type);
           
           if (baseType === typeName) {
             const sourceNodeId = `${importFilePath}:${typeName}`;
+            if (sourceNodeId === targetNode.id) return;
             edges.push({
               id: `${sourceNodeId}-to-${targetNode.id}`,
               source: sourceNodeId,
@@ -121,13 +128,15 @@ export class TypeScriptScanner {
         if (!targetNode.properties) return;
         
         targetNode.properties.forEach(targetProp => {
-          importedTypes.forEach((importFilePath, typeName) => {
+          referencedTypes.forEach((importFilePath, typeName) => {
             const baseType = this.extractBaseType(targetProp.type);
             
             // Check if this property is a direct reference to an imported type
             if (baseType === typeName) {
               const sourceNodeId = `${importFilePath}:${typeName}`;
-              const sourceNode = this.graphEngine!.getNode(sourceNodeId);
+              if (sourceNodeId === targetNode.id) return;
+              const sourceNode = this.graphEngine!.getNode(sourceNodeId)
+                || nodes.find(n => n.id === sourceNodeId);
               
               // If source type has properties, create field-path edges
               if (sourceNode && sourceNode.properties) {
@@ -256,6 +265,7 @@ export class TypeScriptScanner {
   ): GraphNode {
     const name = node.name.text;
     const values = node.members.map(m => m.name.getText(sourceFile));
+    const members = this.extractEnumMembers(node, sourceFile);
     
     return {
       id: this.generateId(filePath, name),
@@ -264,9 +274,34 @@ export class TypeScriptScanner {
       filePath,
       fileHash,
       intent,
-      metadata: { kind: 'enum', values },
+      metadata: { kind: 'enum', values, members },
       lastModified: new Date().toISOString(),
     };
+  }
+  
+  /**
+   * Enum members with their wire value: the initialiser, or the auto-numbered index.
+   */
+  private extractEnumMembers(
+    node: ts.EnumDeclaration,
+    sourceFile: ts.SourceFile
+  ): Array<{ name: string; value: string }> {
+    let nextAutoNumber: number | undefined = 0;
+    return node.members.map(member => {
+      const name = member.name.getText(sourceFile);
+      const init = member.initializer;
+      let value: string;
+      if (!init) {
+        value = nextAutoNumber !== undefined ? String(nextAutoNumber) : `<auto after non-numeric>`;
+      } else if (ts.isStringLiteralLike(init)) {
+        value = JSON.stringify(init.text);
+      } else {
+        value = init.getText(sourceFile);
+      }
+      const numeric = Number(value);
+      nextAutoNumber = Number.isFinite(numeric) ? numeric + 1 : undefined;
+      return { name, value };
+    });
   }
   
   private extractProperties(
@@ -280,7 +315,7 @@ export class TypeScriptScanner {
         if (member.name) {
           const name = member.name.getText(sourceFile);
           const type = member.type ? member.type.getText(sourceFile) : 'any';
-          const required = !member.questionToken;
+          const required = !member.questionToken && !this.hasOptionalDecorator(member, sourceFile);
           
           // Extract JSDoc comment for field-level intent
           const description = this.extractPropertyDescription(member, sourceFile);
@@ -291,6 +326,27 @@ export class TypeScriptScanner {
     });
     
     return properties;
+  }
+  
+  /**
+   * NestJS: @IsOptional(), @ApiPropertyOptional() or @ApiProperty({ required: false }).
+   */
+  private hasOptionalDecorator(member: ts.Node, sourceFile: ts.SourceFile): boolean {
+    const decorators = ts.canHaveDecorators(member) ? ts.getDecorators(member) || [] : [];
+    return decorators.some(decorator => {
+      const call = decorator.expression;
+      if (!ts.isCallExpression(call)) return false;
+      const decoratorName = call.expression.getText(sourceFile);
+      if (decoratorName === 'IsOptional' || decoratorName === 'ApiPropertyOptional') return true;
+      if (decoratorName !== 'ApiProperty') return false;
+      const options = call.arguments[0];
+      if (!options || !ts.isObjectLiteralExpression(options)) return false;
+      return options.properties.some(prop =>
+        ts.isPropertyAssignment(prop) &&
+        prop.name.getText(sourceFile) === 'required' &&
+        prop.initializer.kind === ts.SyntaxKind.FalseKeyword
+      );
+    });
   }
   
   private extractPropertyDescription(node: ts.Node, sourceFile: ts.SourceFile): string | undefined {
