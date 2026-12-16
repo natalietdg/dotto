@@ -3,6 +3,9 @@
  */
 
 import chalk from 'chalk';
+import * as http from 'http';
+import * as fs from 'fs';
+import * as path from 'path';
 import { GraphEngine } from '../graph/GraphEngine';
 import { Crawler } from '../scanner/Crawler';
 import { ImpactAnalyzer } from '../analysis/ImpactAnalyzer';
@@ -384,4 +387,120 @@ export async function verifyCommand(txId: string): Promise<void> {
   console.log(chalk.green('✔ Proof Verified\n'));
   console.log(chalk.gray('The drift certificate is cryptographically signed and anchored on Hedera.\n'));
   console.log(chalk.gray('Immutability: Guaranteed ✓\n'));
+}
+
+/**
+ * Serve the live viewer
+ */
+export async function serveCommand(options: { port?: number }): Promise<void> {
+  const port = options.port || 5173;
+
+  console.log(chalk.cyan('\n🚀 Starting dotto viewer...\n'));
+
+  // Find the viewer directory (in the installed package)
+  // __dirname will be dist/cli, so go up one level to dist, then into viewer
+  const viewerDir = path.join(__dirname, '../viewer');
+
+  if (!fs.existsSync(viewerDir)) {
+    console.log(chalk.red('❌ Viewer not found\n'));
+    console.log(chalk.gray('The viewer may not be built yet. Try running: npm run build-viewer\n'));
+    process.exit(1);
+  }
+
+  // Check if graph.json exists in current directory
+  const graphPath = path.join(process.cwd(), 'graph.json');
+  if (!fs.existsSync(graphPath)) {
+    console.log(chalk.yellow('⚠️  graph.json not found\n'));
+    console.log(chalk.gray('Run `dotto crawl` first to generate the dependency graph.\n'));
+    process.exit(1);
+  }
+
+  // Create a simple HTTP server
+  const server = http.createServer((req, res) => {
+    let filePath = req.url === '/' ? '/index.html' : req.url || '/index.html';
+
+    // Serve data files from current working directory
+    if (filePath === '/graph.json' || filePath === '/drift.json' || filePath === '/driftpack.json') {
+      const dataPath = path.join(
+        process.cwd(),
+        filePath === '/driftpack.json' ? '.dotto/driftpack.json' : filePath.substring(1)
+      );
+
+      if (fs.existsSync(dataPath)) {
+        const content = fs.readFileSync(dataPath);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(content);
+      } else {
+        // Return empty data for missing files
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (filePath === '/drift.json') {
+          res.end(JSON.stringify({ diffs: [] }));
+        } else if (filePath === '/driftpack.json') {
+          res.end(JSON.stringify({}));
+        } else {
+          res.end('{}');
+        }
+      }
+      return;
+    }
+
+    // Serve static files from viewer directory
+    const fullPath = path.join(viewerDir, filePath);
+
+    // Security: prevent directory traversal
+    if (!fullPath.startsWith(viewerDir)) {
+      res.writeHead(403);
+      res.end('Forbidden');
+      return;
+    }
+
+    fs.readFile(fullPath, (err, data) => {
+      if (err) {
+        res.writeHead(404);
+        res.end('Not found');
+        return;
+      }
+
+      // Set content type based on file extension
+      const ext = path.extname(filePath);
+      const contentTypes: Record<string, string> = {
+        '.html': 'text/html',
+        '.js': 'application/javascript',
+        '.css': 'text/css',
+        '.json': 'application/json',
+        '.png': 'image/png',
+        '.jpg': 'image/jpeg',
+        '.svg': 'image/svg+xml',
+      };
+
+      const contentType = contentTypes[ext] || 'application/octet-stream';
+      res.writeHead(200, { 'Content-Type': contentType });
+      res.end(data);
+    });
+  });
+
+  server.listen(port, () => {
+    console.log(chalk.green(`✓ Viewer running at http://localhost:${port}\n`));
+    console.log(chalk.gray('Press Ctrl+C to stop the server\n'));
+
+    // Try to open in browser
+    const url = `http://localhost:${port}`;
+    const start = process.platform === 'darwin' ? 'open' :
+                  process.platform === 'win32' ? 'start' : 'xdg-open';
+
+    try {
+      require('child_process').exec(`${start} ${url}`);
+    } catch (e) {
+      console.log(chalk.gray(`Open ${url} in your browser\n`));
+    }
+  });
+
+  // Handle graceful shutdown
+  process.on('SIGINT', () => {
+    console.log(chalk.yellow('\n\n⏹  Stopping server...\n'));
+    server.close(() => {
+      console.log(chalk.gray('Server stopped\n'));
+      process.exit(0);
+    });
+  });
 }

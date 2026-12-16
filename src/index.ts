@@ -14,6 +14,9 @@ export { Crawler } from './scanner/Crawler';
 export { TypeScriptScanner } from './scanner/TypeScriptScanner';
 export { OpenAPIScanner } from './scanner/OpenAPIScanner';
 
+// Git
+export { GitScanner } from './git/GitScanner';
+
 // Analysis
 export { ImpactAnalyzer } from './analysis/ImpactAnalyzer';
 export { ProvenanceAnalyzer } from './analysis/ProvenanceAnalyzer';
