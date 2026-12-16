@@ -69,8 +69,7 @@ export class ImpactAnalyzer {
       for (const item of items) {
         const depNode = this.graphEngine.getNode(item.nodeId);
         if (depNode) {
-          const confidence = (item.confidence * 100).toFixed(0);
-          report += `    • ${depNode.name} (${depNode.type}) [confidence: ${confidence}%]\n`;
+          report += `    • ${depNode.name} (${depNode.type})\n`;
           report += `      ${depNode.filePath}\n`;
         }
       }

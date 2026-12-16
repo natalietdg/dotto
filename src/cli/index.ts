@@ -12,14 +12,17 @@ import {
   recordProofCommand,
   anchorCommand,
   verifyCommand,
+  serveCommand,
 } from './commands';
+
+const packageJson = require('../../package.json');
 
 const program = new Command();
 
 program
   .name('dotto')
   .description('dotto - Enterprise-grade schema dependency analysis')
-  .version('1.1.0');
+  .version(packageJson.version);
 
 program
   .command('init')
@@ -55,7 +58,7 @@ program
       await scanCommand(options);
     } catch (error) {
       console.error('Error:', (error as Error).message);
-      process.exit(1);
+      process.exit(2);
     }
   });
 
@@ -142,6 +145,19 @@ program
   .action(async (txId) => {
     try {
       await verifyCommand(txId);
+    } catch (error) {
+      console.error('Error:', (error as Error).message);
+      process.exit(1);
+    }
+  });
+
+program
+  .command('serve')
+  .description('Start live viewer with interactive dependency graph')
+  .option('-p, --port <number>', 'Port to run server on', '5173')
+  .action(async (options) => {
+    try {
+      await serveCommand({ port: parseInt(options.port) });
     } catch (error) {
       console.error('Error:', (error as Error).message);
       process.exit(1);

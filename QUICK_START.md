@@ -27,7 +27,7 @@ node dist/cli/index.js crawl
 ### 1. Initial Setup
 ```bash
 # In your project root
-npm install -g dotto-cli
+npm install -g @natalietdg/dotto
 dotto init
 dotto crawl
 ```
@@ -56,7 +56,7 @@ dotto graph -o changes-report.html
 ### 4. CI/CD Integration
 ```yaml
 # .github/workflows/schema-check.yml
-- run: npm install -g dotto-cli
+- run: npm install -g @natalietdg/dotto
 - run: dotto crawl --diff
 - run: dotto check
 ```

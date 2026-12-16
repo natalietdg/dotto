@@ -4,10 +4,46 @@
  */
 
 import fg from 'fast-glob';
+import * as fs from 'fs';
+import * as path from 'path';
 import { GraphEngine } from '../graph/GraphEngine';
 import { TypeScriptScanner } from './TypeScriptScanner';
 import { OpenAPIScanner } from './OpenAPIScanner';
 import { CrawlResult, GraphNode } from '../core/types';
+
+export const DEFAULT_INCLUDE_GLOBS = [
+  '**/*.dto.ts',
+  '**/*Dto.ts',
+  '**/*.schema.ts',
+  '**/*Schema.ts',
+  '**/*.interface.ts',
+  '**/*Interface.ts',
+  '**/*.model.ts',
+  '**/*.entity.ts',
+  '**/*.types.ts',
+  '**/types.ts',
+  '**/*.openapi.{json,yaml,yml}',
+  '**/*.swagger.{json,yaml,yml}',
+  '**/openapi.{json,yaml,yml}',
+];
+
+const CONFIG_PATH = path.join('.dotto', 'config.json');
+
+/**
+ * Include globs from .dotto/config.json {"include": [...]}, else the defaults.
+ */
+export function loadIncludeGlobs(cwd: string = process.cwd()): string[] {
+  const configPath = path.join(cwd, CONFIG_PATH);
+  if (!fs.existsSync(configPath)) return DEFAULT_INCLUDE_GLOBS;
+  
+  const config = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+  const include = config.include;
+  if (include === undefined) return DEFAULT_INCLUDE_GLOBS;
+  if (!Array.isArray(include) || include.some((g: unknown) => typeof g !== 'string')) {
+    throw new Error(`${CONFIG_PATH}: "include" must be an array of glob strings`);
+  }
+  return include;
+}
 
 export class Crawler {
   private graphEngine: GraphEngine;
@@ -23,20 +59,10 @@ export class Crawler {
   
   async crawl(options: { diff?: boolean; patterns?: string[] } = {}): Promise<CrawlResult> {
     const startTime = Date.now();
-    const patterns = options.patterns || [
-      '**/*.dto.ts',
-      '**/*Dto.ts',
-      '**/*.schema.ts',
-      '**/*Schema.ts',
-      '**/*.interface.ts',
-      '**/*Interface.ts',
-      '**/*.openapi.{json,yaml,yml}',
-      '**/*.swagger.{json,yaml,yml}',
-      '**/openapi.{json,yaml,yml}',
-    ];
+    const patterns = options.patterns || loadIncludeGlobs();
     
     const files = await fg(patterns, {
-      ignore: ['node_modules/**', 'dist/**', '.git/**'],
+      ignore: ['node_modules/**', '**/node_modules/**', 'dist/**', '.git/**'],
       absolute: true,
     });
     
@@ -102,6 +128,7 @@ export class Crawler {
       removed,
       unchanged,
       duration,
+      filesScanned: files.length,
     };
   }
 }

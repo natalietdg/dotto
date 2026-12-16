@@ -1,0 +1,44 @@
+{
+  "name": "@natalietdg/dotto-claude-code",
+  "version": "0.1.0",
+  "description": "MCP server exposing dotto's schema dependency graph to Claude Code agents",
+  "type": "module",
+  "bin": {
+    "dotto-mcp": "./dist/server.js"
+  },
+  "main": "./dist/server.js",
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/server.js",
+    "dev": "tsc --watch",
+    "clean": "rm -rf dist"
+  },
+  "keywords": [
+    "mcp",
+    "claude-code",
+    "claude",
+    "anthropic",
+    "typescript",
+    "dependency-graph",
+    "blast-radius",
+    "dotto"
+  ],
+  "author": "Natalie Leong",
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "@natalietdg/dotto": "file:..",
+    "zod": "^3.22.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.5",
+    "typescript": "^5.3.3"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

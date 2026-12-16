@@ -19,10 +19,81 @@ export interface SchemaDiff {
 export interface SchemaChange {
   type: 'field_added' | 'field_removed' | 'field_type_changed' | 'field_required_changed' | 'intent_changed' | 'enum_value_changed';
   path: string;
-  oldValue?: any;
-  newValue?: any;
+  // Always strings: the field type, "required"/"optional", or the enum wire value
+  oldValue?: string;
+  newValue?: string;
+  // Whether the field is required, for field_added / field_removed
+  required?: boolean;
   breaking: boolean;
   description: string;
+}
+
+interface EnumMember {
+  name: string;
+  value: string;
+}
+
+/**
+ * Canonical form of a type string so formatting-only edits compare equal:
+ * whitespace outside string literals dropped, `Array<T>` written as `T[]`,
+ * top-level union members sorted.
+ */
+export function normaliseType(typeText: string): string {
+  let text = stripWhitespaceOutsideQuotes(typeText).replace(/^\|/, '');
+  let previous: string;
+  do {
+    previous = text;
+    text = text.replace(/Array<([^<>]+)>/g, (_match, inner: string) =>
+      splitTopLevel(inner, '|').length > 1 ? `(${inner})[]` : `${inner}[]`
+    );
+  } while (text !== previous);
+  return splitTopLevel(text, '|').sort().join('|');
+}
+
+function stripWhitespaceOutsideQuotes(text: string): string {
+  let result = '';
+  let quote: string | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      result += ch;
+      if (ch === '\\') { result += text[++i] ?? ''; continue; }
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      result += ch;
+    } else if (!/\s/.test(ch)) {
+      result += ch;
+    }
+  }
+  return result;
+}
+
+function splitTopLevel(text: string, separator: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let quote: string | null = null;
+  let current = '';
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      current += ch;
+      if (ch === '\\') { current += text[++i] ?? ''; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') quote = ch;
+    else if ('<([{'.includes(ch)) depth++;
+    else if ('>)]}'.includes(ch)) depth--;
+    if (ch === separator && depth === 0) {
+      parts.push(current);
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  parts.push(current);
+  return parts;
 }
 
 export class SchemaDiffer {
@@ -73,12 +144,13 @@ export class SchemaDiffer {
         });
       }
       
-      // Compare enum values
+      // Compare enum members (wire values when both versions have them)
       if (type === 'enum') {
-        const enumChanges = this.compareEnumValues(
-          oldNode.metadata?.values || [],
-          newNode.metadata?.values || []
-        );
+        const oldMembers: EnumMember[] | undefined = oldNode.metadata?.members;
+        const newMembers: EnumMember[] | undefined = newNode.metadata?.members;
+        const enumChanges = oldMembers && newMembers
+          ? this.compareEnumMembers(oldMembers, newMembers)
+          : this.compareEnumValues(oldNode.metadata?.values || [], newNode.metadata?.values || []);
         changes.push(...enumChanges);
       }
     }
@@ -111,7 +183,8 @@ export class SchemaDiffer {
         changes.push({
           type: 'field_removed',
           path: name,
-          oldValue: oldProp,
+          oldValue: oldProp.type,
+          required: oldProp.required,
           breaking: true,
           description: `Property "${name}" was removed`,
         });
@@ -128,7 +201,8 @@ export class SchemaDiffer {
         changes.push({
           type: 'field_added',
           path: name,
-          newValue: newProp,
+          newValue: newProp.type,
+          required: newProp.required,
           breaking,
           description: breaking
             ? `Required property "${name}" was added (breaking)`
@@ -136,15 +210,8 @@ export class SchemaDiffer {
         });
       } else {
         // Check for type changes
-        if (oldProp.type !== newProp.type) {
-          changes.push({
-            type: 'field_type_changed',
-            path: name,
-            oldValue: oldProp.type,
-            newValue: newProp.type,
-            breaking: true,
-            description: `Property "${name}" type changed from "${oldProp.type}" to "${newProp.type}"`,
-          });
+        if (normaliseType(oldProp.type) !== normaliseType(newProp.type)) {
+          changes.push(this.describeTypeChange(name, oldProp, newProp));
         }
         
         // Check for required changes
@@ -153,14 +220,94 @@ export class SchemaDiffer {
           changes.push({
             type: 'field_required_changed',
             path: name,
-            oldValue: oldProp.required,
-            newValue: newProp.required,
+            oldValue: oldProp.required ? 'required' : 'optional',
+            newValue: newProp.required ? 'required' : 'optional',
             breaking,
             description: breaking
               ? `Property "${name}" is now required (breaking)`
               : `Property "${name}" is now optional`,
           });
         }
+      }
+    }
+    
+    return changes;
+  }
+  
+  /**
+   * Type change; only adding enum values (nothing else changed) is non-breaking.
+   */
+  private describeTypeChange(name: string, oldProp: PropertyInfo, newProp: PropertyInfo): SchemaChange {
+    const change: SchemaChange = {
+      type: 'field_type_changed',
+      path: name,
+      oldValue: oldProp.type,
+      newValue: newProp.type,
+      breaking: true,
+      description: `Property "${name}" type changed from "${oldProp.type}" to "${newProp.type}"`,
+    };
+    
+    const oldEnum = oldProp.enumValues;
+    const newEnum = newProp.enumValues;
+    if (oldEnum && newEnum) {
+      const removed = oldEnum.filter(v => !newEnum.includes(v));
+      const added = newEnum.filter(v => !oldEnum.includes(v));
+      const restUnchanged = oldProp.ref === newProp.ref &&
+        oldProp.format === newProp.format &&
+        !!oldProp.nullable === !!newProp.nullable;
+      if (removed.length > 0) {
+        change.description = `Property "${name}" enum value(s) removed: ${removed.join(', ')}`;
+      } else if (restUnchanged) {
+        change.breaking = false;
+        change.description = `Property "${name}" enum value(s) added: ${added.join(', ')}`;
+      }
+    } else if (!oldProp.nullable && newProp.nullable) {
+      change.description = `Property "${name}" is now nullable (${oldProp.type} → ${newProp.type})`;
+    } else if (oldProp.ref && newProp.ref && oldProp.ref !== newProp.ref) {
+      change.description = `Property "${name}" $ref changed from ${oldProp.ref} to ${newProp.ref}`;
+    }
+    return change;
+  }
+  
+  /**
+   * Compare enum members by name and wire value
+   */
+  private compareEnumMembers(oldMembers: EnumMember[], newMembers: EnumMember[]): SchemaChange[] {
+    const changes: SchemaChange[] = [];
+    const newByName = new Map(newMembers.map(m => [m.name, m.value]));
+    const oldNames = new Set(oldMembers.map(m => m.name));
+    
+    for (const { name, value } of oldMembers) {
+      const newValue = newByName.get(name);
+      if (newValue === undefined) {
+        changes.push({
+          type: 'enum_value_changed',
+          path: `values.${name}`,
+          oldValue: value,
+          breaking: true,
+          description: `Enum member "${name}" was removed (breaking)`,
+        });
+      } else if (newValue !== value) {
+        changes.push({
+          type: 'enum_value_changed',
+          path: `values.${name}`,
+          oldValue: value,
+          newValue,
+          breaking: true,
+          description: `Enum member "${name}" value changed from ${value} to ${newValue} (breaking)`,
+        });
+      }
+    }
+    
+    for (const { name, value } of newMembers) {
+      if (!oldNames.has(name)) {
+        changes.push({
+          type: 'enum_value_changed',
+          path: `values.${name}`,
+          newValue: value,
+          breaking: false,
+          description: `Enum member "${name}" was added`,
+        });
       }
     }
     
@@ -216,7 +363,9 @@ export class SchemaDiffer {
       const newNode = newNodes.get(nodeId);
       
       const diff = this.diff(oldNode, newNode);
-      if (diff.changeType !== 'unchanged') {
+      // Modified file but no schema-level change (comments, formatting, sibling types)
+      const hasNoSchemaChange = diff.changeType === 'modified' && diff.changes.length === 0;
+      if (diff.changeType !== 'unchanged' && !hasNoSchemaChange) {
         diffs.push(diff);
       }
     }
@@ -258,7 +407,7 @@ export class SchemaDiffer {
     }
     
     if (diffs.length === 0) {
-      lines.push('✓ No schema changes detected\n');
+      lines.push('✓ No schema changes\n');
     }
     
     return lines.join('\n');

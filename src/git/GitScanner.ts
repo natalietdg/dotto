@@ -3,19 +3,23 @@
  * Compare schema changes between commits
  */
 
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import * as fs from 'fs';
-import * as path from 'path';
 import { GraphEngine } from '../graph/GraphEngine';
 import { Crawler } from '../scanner/Crawler';
 import { SchemaDiffer, SchemaDiff } from '../diff/SchemaDiffer';
+import { GraphNode } from '../core/types';
 
 export interface GitComparisonResult {
   baseCommit: string;
   headCommit: string;
   diffs: SchemaDiff[];
   filesChanged: string[];
+  schemaFilesScanned?: number;
 }
+
+const BASELINE_GRAPH_PATH = '.dotto-baseline.json';
+const HEAD_GRAPH_PATH = '.dotto-head.json';
 
 export class GitScanner {
   private repoPath: string;
@@ -23,13 +27,50 @@ export class GitScanner {
   constructor(repoPath: string = process.cwd()) {
     this.repoPath = repoPath;
   }
+
+  /**
+   * Run git with an argument array (no shell), returning trimmed stdout.
+   * Throws with git's stderr on failure.
+   */
+  private runGit(args: string[]): string {
+    try {
+      return execFileSync('git', args, {
+        cwd: this.repoPath,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+    } catch (error) {
+      const stderr = String((error as { stderr?: string }).stderr || '').trim();
+      throw new Error(`git ${args.join(' ')} failed${stderr ? `: ${stderr}` : ''}`);
+    }
+  }
+
+  /**
+   * Resolve a ref to a commit sha, or throw a message the user can act on.
+   */
+  verifyCommit(ref: string): string {
+    if (!ref || ref.trim() === '') {
+      throw new Error('No base commit given. Pass --base <ref>, e.g. --base origin/main');
+    }
+    if (ref.startsWith('-')) {
+      throw new Error(`Invalid base ref "${ref}"`);
+    }
+    try {
+      return this.runGit(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
+    } catch {
+      throw new Error(
+        `Base commit "${ref}" not found in this clone. ` +
+        'In CI, fetch full history (actions/checkout with fetch-depth: 0) so the base branch is available.'
+      );
+    }
+  }
   
   /**
    * Get current git commit hash
    */
   getCurrentCommit(): string {
     try {
-      return execSync('git rev-parse HEAD', { cwd: this.repoPath, encoding: 'utf-8' }).trim();
+      return this.runGit(['rev-parse', 'HEAD']);
     } catch (error) {
       throw new Error('Not a git repository or git not available');
     }
@@ -40,10 +81,7 @@ export class GitScanner {
    */
   getChangedFiles(baseCommit: string, headCommit: string = 'HEAD'): string[] {
     try {
-      const output = execSync(
-        `git diff --name-only ${baseCommit} ${headCommit}`,
-        { cwd: this.repoPath, encoding: 'utf-8' }
-      );
+      const output = this.runGit(['diff', '--name-only', baseCommit, headCommit, '--']);
       
       return output
         .split('\n')
@@ -58,11 +96,8 @@ export class GitScanner {
    * Check if file is a schema file
    */
   private isSchemaFile(filePath: string): boolean {
-    return /\.(dto|schema|interface)\.ts$/i.test(filePath) ||
-           /Dto\.ts$/i.test(filePath) ||
-           /Schema\.ts$/i.test(filePath) ||
-           /Interface\.ts$/i.test(filePath) ||
-           /\.(openapi|swagger)\.(json|yaml|yml)$/i.test(filePath);
+    // Which files hold schemas is decided by the crawler's include globs.
+    return /\.(ts|tsx|json|yaml|yml)$/i.test(filePath);
   }
   
   /**
@@ -70,115 +105,85 @@ export class GitScanner {
    */
   getFileAtCommit(filePath: string, commit: string): string | null {
     try {
-      return execSync(
-        `git show ${commit}:${filePath}`,
-        { cwd: this.repoPath, encoding: 'utf-8' }
-      );
+      return this.runGit(['show', `${commit}:${filePath}`]);
     } catch (error) {
       return null; // File didn't exist at that commit
     }
   }
   
   /**
+   * Crawl the working tree into a fresh temp graph and return its nodes.
+   */
+  private async crawlSnapshot(graphPath: string): Promise<{ nodes: Map<string, GraphNode>; filesScanned: number }> {
+    this.removeTempGraph(graphPath);
+    const engine = new GraphEngine(graphPath);
+    const result = await new Crawler(engine).crawl();
+    return {
+      nodes: new Map(engine.getAllNodes().map(n => [n.id, n])),
+      filesScanned: result.filesScanned,
+    };
+  }
+
+  private removeTempGraph(graphPath: string): void {
+    if (fs.existsSync(graphPath)) fs.unlinkSync(graphPath);
+  }
+
+  private removeTempGraphs(): void {
+    try {
+      this.removeTempGraph(BASELINE_GRAPH_PATH);
+      this.removeTempGraph(HEAD_GRAPH_PATH);
+    } catch {
+      // Temp files are best-effort cleanup
+    }
+  }
+
+  /**
    * Compare schemas between two commits
    */
   async compareCommits(baseCommit: string, headCommit: string = 'HEAD'): Promise<GitComparisonResult> {
     const filesChanged = this.getChangedFiles(baseCommit, headCommit);
     
-    // Scan baseline
-    const baseEngine = new GraphEngine('.dotto-baseline.json');
-    const baseCrawler = new Crawler(baseEngine);
-    await baseCrawler.crawl();
-    const baseNodes = new Map(baseEngine.getAllNodes().map(n => [n.id, n]));
-    
-    // Scan current
-    const headEngine = new GraphEngine('.dotto-head.json');
-    const headCrawler = new Crawler(headEngine);
-    await headCrawler.crawl();
-    const headNodes = new Map(headEngine.getAllNodes().map(n => [n.id, n]));
-    
-    // Compute diffs
-    const differ = new SchemaDiffer();
-    const diffs = differ.diffMany(baseNodes, headNodes);
-    
-    // Cleanup temp files
     try {
-      fs.unlinkSync('.dotto-baseline.json');
-      fs.unlinkSync('.dotto-head.json');
-    } catch (e) {
-      // Ignore cleanup errors
+      const base = await this.crawlSnapshot(BASELINE_GRAPH_PATH);
+      const head = await this.crawlSnapshot(HEAD_GRAPH_PATH);
+      const diffs = new SchemaDiffer().diffMany(base.nodes, head.nodes);
+      return { baseCommit, headCommit, diffs, filesChanged, schemaFilesScanned: head.filesScanned };
+    } finally {
+      this.removeTempGraphs();
     }
-    
-    return {
-      baseCommit,
-      headCommit,
-      diffs,
-      filesChanged,
-    };
   }
   
   /**
    * Compare two commits or branches
    */
   async scanCommitRange(baseRef: string, headRef: string): Promise<GitComparisonResult> {
-    const baseCommit = this.resolveRef(baseRef);
-    const headCommit = this.resolveRef(headRef);
+    const baseCommit = this.verifyCommit(baseRef);
+    const headCommit = this.verifyCommit(headRef);
     
     console.log(`Comparing ${baseRef} (${baseCommit.substring(0, 8)}) → ${headRef} (${headCommit.substring(0, 8)})`);
     
-    // Get changed files between commits
     const filesChanged = this.getChangedFilesBetweenCommits(baseCommit, headCommit);
     
     if (filesChanged.length === 0) {
-      return {
-        baseCommit,
-        headCommit,
-        diffs: [],
-        filesChanged: [],
-      };
+      return { baseCommit, headCommit, diffs: [], filesChanged: [], schemaFilesScanned: 0 };
     }
     
-    // Checkout base commit temporarily
+    // Restore target: the branch name, or the sha when HEAD is detached
     const currentBranch = this.getCurrentBranch();
-    execSync(`git checkout ${baseCommit}`, { cwd: this.repoPath, stdio: 'ignore' });
+    const restoreRef = currentBranch === 'HEAD' ? this.getCurrentCommit() : currentBranch;
     
     try {
-      // Scan base commit
-      const baseEngine = new GraphEngine('.dotto-baseline.json');
-      const baseCrawler = new Crawler(baseEngine);
-      await baseCrawler.crawl();
-      const baseNodes = new Map(baseEngine.getAllNodes().map(n => [n.id, n]));
+      this.runGit(['checkout', '--quiet', baseCommit]);
+      const base = await this.crawlSnapshot(BASELINE_GRAPH_PATH);
       
-      // Checkout head commit
-      execSync(`git checkout ${headCommit}`, { cwd: this.repoPath, stdio: 'ignore' });
+      this.runGit(['checkout', '--quiet', headCommit]);
+      const head = await this.crawlSnapshot(HEAD_GRAPH_PATH);
       
-      // Scan head commit
-      const headEngine = new GraphEngine('.dotto-head.json');
-      const headCrawler = new Crawler(headEngine);
-      await headCrawler.crawl();
-      const headNodes = new Map(headEngine.getAllNodes().map(n => [n.id, n]));
-      
-      // Compute diffs
-      const differ = new SchemaDiffer();
-      const diffs = differ.diffMany(baseNodes, headNodes);
-      
-      // Cleanup
-      try {
-        fs.unlinkSync('.dotto-baseline.json');
-        fs.unlinkSync('.dotto-head.json');
-      } catch (e) {
-        // Ignore cleanup errors
-      }
-      
-      return {
-        baseCommit,
-        headCommit,
-        diffs,
-        filesChanged,
-      };
+      const diffs = new SchemaDiffer().diffMany(base.nodes, head.nodes);
+      return { baseCommit, headCommit, diffs, filesChanged, schemaFilesScanned: head.filesScanned };
     } finally {
-      // Always restore original branch
-      execSync(`git checkout ${currentBranch}`, { cwd: this.repoPath, stdio: 'ignore' });
+      this.removeTempGraphs();
+      this.runGit(['checkout', '--quiet', restoreRef]);
     }
   }
   
@@ -188,7 +193,6 @@ export class GitScanner {
   async scanUncommittedChanges(): Promise<GitComparisonResult> {
     const headCommit = this.getCurrentCommit();
     
-    // Get changed files in working directory
     const filesChanged = this.getWorkingDirectoryChanges();
     
     if (filesChanged.length === 0) {
@@ -197,66 +201,38 @@ export class GitScanner {
         headCommit: 'working-directory',
         diffs: [],
         filesChanged: [],
+        schemaFilesScanned: 0,
       };
     }
     
     // Stash current changes temporarily
     const hasStash = this.stashChanges();
+    let stashRestored = false;
     
     try {
       // Scan baseline (HEAD - committed version)
-      const baseEngine = new GraphEngine('.dotto-baseline.json');
-      const baseCrawler = new Crawler(baseEngine);
-      await baseCrawler.crawl();
-      const baseNodes = new Map(baseEngine.getAllNodes().map(n => [n.id, n]));
+      const base = await this.crawlSnapshot(BASELINE_GRAPH_PATH);
       
-      // Restore working directory changes
       if (hasStash) {
         this.unstashChanges();
+        stashRestored = true;
       }
       
-      // Scan current working directory
-      const headEngine = new GraphEngine('.dotto-head.json');
-      const headCrawler = new Crawler(headEngine);
-      await headCrawler.crawl();
-      const headNodes = new Map(headEngine.getAllNodes().map(n => [n.id, n]));
-      
-      // Compute diffs
-      const differ = new SchemaDiffer();
-      const diffs = differ.diffMany(baseNodes, headNodes);
-      
-      // Cleanup temp files
-      try {
-        const fs = require('fs');
-        fs.unlinkSync('.dotto-baseline.json');
-        fs.unlinkSync('.dotto-head.json');
-      } catch (e) {
-        // Ignore cleanup errors
-      }
+      const head = await this.crawlSnapshot(HEAD_GRAPH_PATH);
+      const diffs = new SchemaDiffer().diffMany(base.nodes, head.nodes);
       
       return {
         baseCommit: headCommit,
         headCommit: 'working-directory',
         diffs,
         filesChanged,
+        schemaFilesScanned: head.filesScanned,
       };
-    } catch (error) {
-      // Make sure to restore stash on error
-      if (hasStash) {
+    } finally {
+      this.removeTempGraphs();
+      if (hasStash && !stashRestored) {
         this.unstashChanges();
       }
-      throw error;
-    }
-  }
-  
-  /**
-   * Resolve a git ref (branch, tag, commit) to full commit hash
-   */
-  private resolveRef(ref: string): string {
-    try {
-      return execSync(`git rev-parse ${ref}`, { cwd: this.repoPath, encoding: 'utf-8' }).trim();
-    } catch (error) {
-      throw new Error(`Failed to resolve git ref: ${ref}`);
     }
   }
   
@@ -265,7 +241,7 @@ export class GitScanner {
    */
   getCurrentBranch(): string {
     try {
-      return execSync('git rev-parse --abbrev-ref HEAD', { cwd: this.repoPath, encoding: 'utf-8' }).trim();
+      return this.runGit(['rev-parse', '--abbrev-ref', 'HEAD']);
     } catch (error) {
       return 'HEAD';
     }
@@ -276,7 +252,7 @@ export class GitScanner {
    */
   getRepositoryName(): string {
     try {
-      const remote = execSync('git config --get remote.origin.url', { cwd: this.repoPath, encoding: 'utf-8' }).trim();
+      const remote = this.runGit(['config', '--get', 'remote.origin.url']);
       // Extract repo name from URL (e.g., git@github.com:user/repo.git -> user/repo)
       const match = remote.match(/[:/]([^/]+\/[^/]+?)(\.git)?$/);
       return match ? match[1] : 'unknown';
@@ -286,28 +262,13 @@ export class GitScanner {
   }
   
   /**
-   * Get changed files between two commits
+   * Get changed files between two commits. Throws if git diff fails.
    */
   private getChangedFilesBetweenCommits(baseCommit: string, headCommit: string): string[] {
-    try {
-      const output = execSync(
-        `git diff --name-only ${baseCommit} ${headCommit}`,
-        { cwd: this.repoPath, encoding: 'utf-8' }
-      );
-      
-      return output
-        .split('\n')
-        .filter(f => f.trim())
-        .filter(f => 
-          f.endsWith('.ts') || 
-          f.endsWith('.tsx') || 
-          f.endsWith('.json') || 
-          f.endsWith('.yaml') || 
-          f.endsWith('.yml')
-        );
-    } catch (error) {
-      return [];
-    }
+    return this.runGit(['diff', '--name-only', baseCommit, headCommit, '--'])
+      .split('\n')
+      .filter(f => f.trim())
+      .filter(f => this.isSchemaFile(f));
   }
   
   /**
@@ -315,7 +276,7 @@ export class GitScanner {
    */
   private stashChanges(): boolean {
     try {
-      execSync('git stash push -u -m "dotto-temp-scan"', { cwd: this.repoPath, stdio: 'pipe' });
+      this.runGit(['stash', 'push', '-u', '-m', 'dotto-temp-scan']);
       return true;
     } catch (error) {
       return false;
@@ -327,7 +288,7 @@ export class GitScanner {
    */
   private unstashChanges(): void {
     try {
-      execSync('git stash pop', { cwd: this.repoPath, stdio: 'pipe' });
+      this.runGit(['stash', 'pop']);
     } catch (error) {
       console.warn('Warning: Failed to restore stashed changes');
     }
@@ -337,19 +298,10 @@ export class GitScanner {
    * Get files changed in working directory (uncommitted)
    */
   private getWorkingDirectoryChanges(): string[] {
-    try {
-      const output = execSync(
-        'git diff --name-only HEAD',
-        { cwd: this.repoPath, encoding: 'utf-8' }
-      );
-      
-      return output
-        .split('\n')
-        .filter(f => f.trim().length > 0)
-        .filter(f => this.isSchemaFile(f));
-    } catch (error) {
-      return [];
-    }
+    return this.runGit(['diff', '--name-only', 'HEAD', '--'])
+      .split('\n')
+      .filter(f => f.trim().length > 0)
+      .filter(f => this.isSchemaFile(f));
   }
   
   /**
@@ -357,10 +309,7 @@ export class GitScanner {
    */
   getCommitMessage(commit: string): string {
     try {
-      return execSync(
-        `git log -1 --pretty=%B ${commit}`,
-        { cwd: this.repoPath, encoding: 'utf-8' }
-      ).trim();
+      return this.runGit(['log', '-1', '--pretty=%B', commit, '--']);
     } catch (error) {
       return '';
     }
@@ -371,10 +320,7 @@ export class GitScanner {
    */
   getCommitAuthor(commit: string): string {
     try {
-      return execSync(
-        `git log -1 --pretty=%an ${commit}`,
-        { cwd: this.repoPath, encoding: 'utf-8' }
-      ).trim();
+      return this.runGit(['log', '-1', '--pretty=%an', commit, '--']);
     } catch (error) {
       return '';
     }
@@ -385,8 +331,7 @@ export class GitScanner {
    */
   isWorkingDirectoryClean(): boolean {
     try {
-      const status = execSync('git status --porcelain', { cwd: this.repoPath, encoding: 'utf-8' });
-      return status.trim().length === 0;
+      return this.runGit(['status', '--porcelain']).length === 0;
     } catch (error) {
       return false;
     }

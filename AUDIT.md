@@ -1,0 +1,3 @@
+#1 | 2026-11-30 | ACTION | Claude | Published @natalietdg/dotto 1.1.5 from branch claude/dotto-1.1.x (Natalie approved web auth); Action pinned to 1.1.5 and pushed; temp worktree removed, branch kept | npm publish '+ @natalietdg/dotto@1.1.5'
+#2 | 2026-11-30 | DECISION | Natalie | Legacy-code tool: the node graph is for AI agents to read, not humans. This retracts Claude's 'hairball nobody reads' objection, which assumed humans would read it | chat
+#3 | 2026-12-03 | DECISION | Natalie | Legacy-code tool targets TypeScript first, reusing DoTTO's TypeScriptScanner (Claude offered TS vs Java/C#) | chat
