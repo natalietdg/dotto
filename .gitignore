@@ -26,4 +26,4 @@ src/viewer/public/driftpack.json
 # Example files
 examples/fx-payload.dto.ts
 examples/loan.dto.ts
-examples/user.dto.ts
+examples/user.dto.ts.npmrc
